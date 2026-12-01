@@ -1,86 +1,107 @@
-//! Minimum-cost bipartite matching utilities.
-//!
-//! Sokoban solvers often use a *minimum-cost perfect matching* between boxes
-//! and goals as an admissible heuristic. This module provides a small, reliable
-//! implementation based on subset dynamic programming, which is typically
-//! faster and easier to verify than a handwritten Hungarian algorithm for
-//! Sokoban-sized instances.
+//! Minimum-cost bipartite matching between boxes and goals.
 
-/// Computes a minimum-cost perfect matching for a square `n × n` cost matrix
-/// stored row-major in a flat slice.
+use smallvec::{smallvec, SmallVec};
+
+/// Returns the minimum cost and the column assigned to each row of a square,
+/// row-major cost matrix. An edge with cost `i32::MAX` is forbidden.
 ///
-/// `cost[i * n + j]` is the cost of assigning box `i` to goal `j`. Costs of
-/// `i32::MAX` are treated as "impossible edges". The flat representation
-/// avoids the `n + 1` allocations of a `Vec<Vec<i32>>` per call — meaningful
-/// because the heuristic builds and discards a fresh cost matrix on every
-/// cache miss.
-///
-/// Returns `None` when no perfect matching exists.
-///
-/// # Complexity
-///
-/// `O(n * 2^n)` time and `O(2^n)` memory, where `n` is the number of
-/// boxes/goals. For Sokoban levels (usually `n <= 20`) this is competitive
-/// and very robust.
+/// Returns `None` for an invalid matrix size, an infeasible assignment, or a
+/// total outside the range of `i32`. The Hungarian algorithm uses O(n³) time
+/// and O(n) auxiliary space.
 pub fn min_cost_matching(cost: &[i32], n: usize) -> Option<(i32, Vec<usize>)> {
-    if n == 0 {
-        return Some((0, Vec::new()));
-    }
-    if cost.len() != n * n {
-        return None;
-    }
-    if n > 22 {
-        // Guardrail: subset DP scales exponentially. Swap to min-cost flow / Hungarian
-        // if you intend to support levels with many boxes.
-        return None;
-    }
+    let mut assignment = Vec::new();
+    let total = hungarian(cost, n, Some(&mut assignment))?;
+    Some((total, assignment))
+}
 
-    let full = 1usize << n;
-    let mut dp = vec![i64::MAX; full];
-    let mut parent: Vec<Option<(usize, usize)>> = vec![None; full]; // (prev_mask, chosen_goal)
+/// The solver needs only the lower bound, so it can skip exporting the assignment.
+pub(crate) fn min_matching_cost(cost: &[i32], n: usize) -> Option<i32> {
+    hungarian(cost, n, None)
+}
 
-    dp[0] = 0;
+#[derive(Clone, Default)]
+struct Column {
+    row: usize,
+    potential: i64,
+    predecessor: usize,
+    slack: i64,
+    in_tree: bool,
+}
 
-    for mask in 0..full {
-        let i = mask.count_ones() as usize;
-        if i >= n {
-            continue;
-        }
-        let base = dp[mask];
-        if base == i64::MAX {
-            continue;
-        }
-
-        for g in 0..n {
-            if (mask & (1 << g)) != 0 {
-                continue;
-            }
-            let c = cost[i * n + g];
-            if c == i32::MAX {
-                continue;
-            }
-            let nm = mask | (1 << g);
-            let cand = base + c as i64;
-            if cand < dp[nm] {
-                dp[nm] = cand;
-                parent[nm] = Some((mask, g));
-            }
-        }
-    }
-
-    let best = dp[full - 1];
-    if best == i64::MAX || best > i32::MAX as i64 {
+fn hungarian(cost: &[i32], n: usize, assignment: Option<&mut Vec<usize>>) -> Option<i32> {
+    if n.checked_mul(n)? != cost.len() {
         return None;
     }
 
-    // Reconstruct assignment[box_i] = goal_j
-    let mut assignment = vec![0usize; n];
-    let mut mask = full - 1;
-    for box_i in (0..n).rev() {
-        let (pm, g) = parent[mask]?;
-        assignment[box_i] = g;
-        mask = pm;
+    // One-based indices leave column zero as the root of each augmenting tree.
+    // A zero row denotes a free column. Small puzzles fit inline.
+    let mut columns: SmallVec<[Column; 16]> = smallvec![Column::default(); n + 1];
+    let mut row_potential: SmallVec<[i64; 16]> = smallvec![0; n + 1];
+    for row in 1..=n {
+        columns[0].row = row;
+        for col in &mut columns {
+            col.slack = i64::MAX;
+            col.in_tree = false;
+        }
+
+        let mut current = 0;
+        loop {
+            columns[current].in_tree = true;
+            let tree_row = columns[current].row;
+            let costs = &cost[(tree_row - 1) * n..tree_row * n];
+            let mut delta = i64::MAX;
+            let mut next = 0;
+
+            for (j, col) in columns.iter_mut().enumerate().skip(1) {
+                if col.in_tree {
+                    continue;
+                }
+                let edge = costs[j - 1];
+                if edge != i32::MAX {
+                    let reduced = i64::from(edge) - row_potential[tree_row] - col.potential;
+                    if reduced < col.slack {
+                        col.slack = reduced;
+                        col.predecessor = current;
+                    }
+                }
+                // Slack includes edges from *all* rows already in the tree.
+                if col.slack < delta {
+                    delta = col.slack;
+                    next = j;
+                }
+            }
+            if delta == i64::MAX {
+                return None;
+            }
+
+            for col in &mut columns {
+                if col.in_tree {
+                    row_potential[col.row] += delta;
+                    col.potential -= delta;
+                } else if col.slack != i64::MAX {
+                    col.slack -= delta;
+                }
+            }
+            current = next;
+            if columns[current].row == 0 {
+                break;
+            }
+        }
+
+        // Flip the augmenting path from the free column back to the root.
+        while current != 0 {
+            let prev = columns[current].predecessor;
+            columns[current].row = columns[prev].row;
+            current = prev;
+        }
     }
 
-    Some((best as i32, assignment))
+    let total = i32::try_from(-columns[0].potential).ok()?;
+    if let Some(assignment) = assignment {
+        assignment.resize(n, 0);
+        for (column, matched) in columns[1..].iter().enumerate() {
+            assignment[matched.row - 1] = column;
+        }
+    }
+    Some(total)
 }

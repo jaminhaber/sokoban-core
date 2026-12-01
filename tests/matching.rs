@@ -92,11 +92,67 @@ fn assignment_is_a_valid_permutation() {
 }
 
 #[test]
-fn returns_none_above_size_limit() {
-    // The subset-DP implementation guards against `n > 22` to avoid OOM.
+fn matches_large_sparse_matrix() {
     let n = 23;
-    let cost = vec![0i32; n * n];
+    let mut cost = vec![INF; n * n];
+    let permutation: Vec<_> = (0..n).map(|row| (row + 1) % n).collect();
+    for (row, &column) in permutation.iter().enumerate() {
+        cost[row * n + column] = 2;
+    }
+    assert_eq!(min_cost_matching(&cost, n), Some((46, permutation)));
+
+    // Two rows can now reach only column 1.
+    cost[n + 2] = INF;
+    cost[n + 1] = 2;
     assert!(min_cost_matching(&cost, n).is_none());
+}
+
+#[test]
+fn signed_costs_and_out_of_range_totals() {
+    assert_eq!(
+        min_cost_matching(&[-4, -3, -3, 0], 2),
+        Some((-6, vec![1, 0]))
+    );
+    assert!(min_cost_matching(&[i32::MIN, INF, INF, -1], 2).is_none());
+    assert!(min_cost_matching(&[i32::MAX - 1, INF, INF, 2], 2).is_none());
+    assert!(min_cost_matching(&[], usize::MAX).is_none());
+}
+
+#[test]
+fn matches_exhaustive_permutations_on_small_sparse_matrices() {
+    use itertools::Itertools;
+
+    let mut seed = 42_u32;
+    for n in 1..=6 {
+        for _ in 0..64 {
+            let cost: Vec<_> = (0..n * n)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    match (seed >> 16) % 8 {
+                        0..=2 => INF,
+                        value => value as i32 - 5,
+                    }
+                })
+                .collect();
+            let sum = |columns: &[usize]| -> Option<i32> {
+                columns
+                    .iter()
+                    .enumerate()
+                    .map(|(row, &column)| {
+                        let edge = cost[row * n + column];
+                        (edge != INF).then_some(edge)
+                    })
+                    .sum()
+            };
+            let expected = (0..n).permutations(n).filter_map(|p| sum(&p)).min();
+            let actual = min_cost_matching(&cost, n);
+            assert_eq!(actual.as_ref().map(|(total, _)| *total), expected);
+            if let Some((total, columns)) = actual {
+                assert_eq!(sum(&columns), Some(total));
+                assert!(columns.into_iter().sorted().eq(0..n));
+            }
+        }
+    }
 }
 
 #[test]

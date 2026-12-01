@@ -327,7 +327,7 @@ fn optimal_move_yields_no_more_moves_than_fast() {
 
 #[test]
 fn optimal_move_matches_takaken_microban_minimums() {
-    let fast_case_level_numbers = [1, 2, 3, 4, 5, 9, 17, 21, 30, 44];
+    let fast_case_level_numbers = [1, 2, 3, 4, 5, 9, 17, 21, 30, 44, 95];
 
     for &(level_no, expected_moves) in TAKAKEN_MICROBAN_MIN_MOVES
         .iter()
@@ -648,6 +648,21 @@ fn distance_matrix_then_lower_bounds_are_consistent() {
             pos
         );
     }
+}
+
+#[test]
+fn twenty_three_boxes_one_push() {
+    let row = format!("#@$.{}#", "*".repeat(22));
+    let wall = "#".repeat(row.len());
+    let mut level = Level::from_str(&format!("{wall}\n{row}\n{wall}")).unwrap();
+    let solver = Solver::new(level.map().clone(), Strategy::OptimalPush);
+    assert_eq!(solver.ida_star_search(), Ok(()));
+    let solution = solver.a_star_search().unwrap();
+    assert_eq!((solution.moves(), solution.pushes()), (1, 1));
+    level
+        .do_actions(solution.iter().map(|action| action.direction()))
+        .unwrap();
+    assert!(level.is_solved());
 }
 
 #[test]

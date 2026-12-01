@@ -8,13 +8,14 @@
 //! initial state, finding a player path before each push using the current
 //! simulated state.
 
-use rustc_hash::FxHashMap;
-
 use crate::{
     direction::Direction, map::Map, math::IVector2, path_finding::find_path, Action, Actions, Tiles,
 };
 
-use super::state::{State, StateKey};
+use super::{
+    state::{State, StateKey},
+    SearchRecords,
+};
 
 /// Single push intention extracted from two consecutive canonical states.
 #[derive(Clone, Copy, Debug)]
@@ -29,12 +30,12 @@ struct PushStep {
 pub(super) fn actions_from_chain(
     map: &Map,
     goal_key: &StateKey,
-    parent: &FxHashMap<StateKey, StateKey>,
+    records: &SearchRecords,
 ) -> Actions {
     // 1) Recover the chain of canonical states from start → goal.
     let mut chain: Vec<&StateKey> = vec![goal_key];
     let mut k = goal_key;
-    while let Some(pk) = parent.get(k) {
+    while let Some(pk) = records[k].parent.as_deref() {
         chain.push(pk);
         k = pk;
     }
@@ -72,7 +73,7 @@ pub(super) fn actions_from_chain(
 
     // 3) Replay forward from the actual initial state, emitting moves.
     let mut actions = Actions::new();
-    let mut sim_state: State = map.clone().into();
+    let mut sim_state: State = map.into();
 
     for step in steps {
         let mut box_pos = step.from;

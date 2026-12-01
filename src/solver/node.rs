@@ -1,81 +1,62 @@
 //! Search node representation and successor generation.
 
-use std::cmp::Ordering;
-
 use smallvec::SmallVec;
+use std::{cmp::Ordering, rc::Rc};
 
+use super::{
+    reachability::Reachability,
+    state::{State, StateKey},
+    Solver, Strategy,
+};
 use crate::{
     deadlock::{introduces_2x2_deadlock, introduces_corral_deadlock, introduces_freeze_deadlock},
     direction::Direction,
-    path_finding::reachable_area_with_distances,
     Tiles,
 };
 
-use super::state::State;
-use super::{Solver, Strategy};
-
-/// Inline storage for successor lists. Most states have ≤8 legal successors;
-/// using `SmallVec` avoids the heap allocation in the inner search loop and
-/// only spills to the heap for unusually wide states. Each `Node` is ~540 B
-/// so 8 inline = ~4.3 KB on the stack — safe even for IDA*'s recursive calls.
-type Successors = SmallVec<[Node; 8]>;
-
-/// A node in the search frontier.
-///
-/// Stores both push and move costs so multiple strategies can share the same
-/// successor generator. The state is stored canonically — for push-space
-/// strategies the player position has already been normalized.
-#[derive(Clone, Eq, Debug)]
-pub struct Node {
-    /// The canonical Sokoban state at this node.
+/// A generated push with the cost and lower bound used by both searches.
+pub(super) struct Node {
     pub state: State,
-    /// Number of pushes taken to reach this node.
-    pub pushes: i32,
-    /// Number of player moves (including pushes as 1 move) taken to reach this
-    /// node.
-    pub moves: i32,
-    /// A strategy-dependent priority value for the open list.
+    pub cost: i32,
+    pub heuristic: i32,
+    pub priority: i32,
+}
+
+/// The A* heap shares the table's canonical key. A queued cost lets stale
+/// entries be discarded after a cheaper route to the same state is found.
+pub(super) struct FrontierEntry {
+    pub key: Rc<StateKey>,
+    pub cost: i32,
     pub priority: i32,
 }
 
 impl Node {
-    /// Creates a new `Node` and computes its priority according to the solver
-    /// strategy.
-    ///
-    /// - `Fast` uses weighted A* in push space.
-    /// - `OptimalPush` uses `pushes + h`.
-    /// - `OptimalMove` uses `moves + h`.
-    pub fn new(state: State, pushes: i32, moves: i32, solver: &Solver) -> Self {
-        let mut state = state;
-        // Canonicalize player position for push-space strategies so that
-        // equivalent player locations within the same reachable region
-        // collapse to a single transposition-table entry.
-        if solver.strategy() != Strategy::OptimalMove {
-            state.normalize(solver.map());
+    fn new(state: State, cost: i32, solver: &Solver) -> Option<Self> {
+        let heuristic = state.heuristic(solver);
+        if heuristic == i32::MAX {
+            return None;
         }
-        let h = state.heuristic(solver);
-
-        let priority = if h == i32::MAX {
-            i32::MAX
-        } else {
-            match solver.strategy() {
-                Strategy::Fast => {
-                    // Weighted A*: pushes + w*h
-                    let w = solver.fast_weight();
-                    pushes.saturating_add(((h as f32) * w).ceil() as i32)
-                }
-                Strategy::Greedy => h,
-                Strategy::OptimalPush => pushes.saturating_add(h),
-                Strategy::OptimalMove => moves.saturating_add(h),
+        let priority = match solver.strategy() {
+            Strategy::Fast => {
+                cost.saturating_add((heuristic as f32 * solver.fast_weight()).ceil() as i32)
             }
+            Strategy::Greedy => heuristic,
+            Strategy::OptimalPush | Strategy::OptimalMove => cost.saturating_add(heuristic),
         };
-
-        Self {
+        Some(Self {
             state,
-            pushes,
-            moves,
+            cost,
+            heuristic,
             priority,
+        })
+    }
+
+    pub(super) fn start(solver: &Solver, reach: &mut Reachability) -> Option<Self> {
+        let mut node = Self::new(solver.map().into(), 0, solver)?;
+        if solver.strategy() != Strategy::OptimalMove && !node.state.box_positions.is_empty() {
+            node.state.player_position = reach.fill(solver.map(), &node.state);
         }
+        Some(node)
     }
 
     /// Generates successor nodes by enumerating all legal pushes.
@@ -91,18 +72,19 @@ impl Node {
     ///
     /// Tunnel macros are applied as forced sequences of pushes through
     /// corridors.
-    pub fn successors(&self, solver: &Solver) -> Successors {
-        let mut successors: Successors = SmallVec::new();
+    pub(super) fn successors(
+        state: &State,
+        cost: i32,
+        solver: &Solver,
+        reach: &mut Reachability,
+    ) -> SmallVec<[Self; 8]> {
+        let mut successors = SmallVec::<[Self; 8]>::new();
+        reach.fill(solver.map(), state);
 
-        // BFS once per expanded node for move-opt edge costs and reachability.
-        let dist = reachable_area_with_distances(self.state.player_position, |p| {
-            !solver.map()[p].intersects(Tiles::Wall) && !self.state.box_positions.contains(&p)
-        });
-
-        for box_position in &self.state.box_positions {
+        for box_position in &state.box_positions {
             for push_direction in Direction::iter() {
                 let behind = box_position - &push_direction.into();
-                let Some(&d_behind) = dist.get(&behind) else {
+                let Some(walk) = reach.walking_cost(solver.map(), behind) else {
                     continue;
                 };
 
@@ -111,7 +93,7 @@ impl Node {
                 // Destination must be a free floor tile.
                 if !solver.map().in_bounds(new_box_position)
                     || solver.map()[new_box_position].intersects(Tiles::Wall)
-                    || self.state.box_positions.contains(&new_box_position)
+                    || state.box_positions.contains(&new_box_position)
                 {
                     continue;
                 }
@@ -122,31 +104,27 @@ impl Node {
                 }
 
                 let mut new_player_position = box_position;
-                let mut new_pushes = self.pushes + 1;
-                let mut new_moves = self.moves + d_behind + 1; // walk behind + push
+                let mut pushes = 1;
 
                 // Tunnel macro: optionally compress forced corridor segments.
                 while solver.tunnel_macros() && solver.is_tunnel(new_box_position, push_direction) {
                     let next = new_box_position + &push_direction.into();
                     if !solver.map().in_bounds(next)
                         || solver.map()[next].intersects(Tiles::Wall)
-                        || self.state.box_positions.contains(&next)
+                        || state.box_positions.contains(&next)
                     {
                         break;
                     }
                     new_player_position = new_box_position;
                     new_box_position = next;
-                    new_pushes += 1;
-                    new_moves += 1;
+                    pushes += 1;
                 }
 
-                let mut new_box_positions = self.state.box_positions.clone();
+                let mut new_box_positions = state.box_positions.clone();
                 new_box_positions.remove(box_position);
                 new_box_positions.insert(new_box_position);
 
-                // Cheap O(1) closed-diagonal (2×2) deadlock check. Catches
-                // some clusters the recursive freeze check misses when its
-                // recursion short-circuits at a wall-blocked box.
+                // Reject closed 2×2 blocks before checking the full frozen component.
                 if introduces_2x2_deadlock(solver.map(), new_box_position, &new_box_positions) {
                     continue;
                 }
@@ -173,15 +151,25 @@ impl Node {
                     continue;
                 }
 
-                successors.push(Node::new(
-                    State {
-                        player_position: new_player_position,
-                        box_positions: new_box_positions,
-                    },
-                    new_pushes,
-                    new_moves,
-                    solver,
-                ));
+                let child = State {
+                    player_position: new_player_position,
+                    box_positions: new_box_positions,
+                };
+                let child_cost = match solver.strategy() {
+                    Strategy::Greedy => 0,
+                    _ => cost + walk + pushes,
+                };
+                if let Some(node) = Self::new(child, child_cost, solver) {
+                    successors.push(node);
+                }
+            }
+        }
+
+        // Finish reading the parent's walking costs before reusing its buffer
+        // for each child's canonical region. Move-optimal keys keep the exact player.
+        if solver.strategy() != Strategy::OptimalMove {
+            for child in &mut successors {
+                child.state.player_position = reach.fill(solver.map(), &child.state);
             }
         }
 
@@ -193,7 +181,9 @@ impl Node {
     }
 }
 
-impl PartialEq for Node {
+impl Eq for FrontierEntry {}
+
+impl PartialEq for FrontierEntry {
     // BinaryHeap only consults `Ord`, so this just needs to be consistent with
     // it. Comparing on priority alone is enough — and avoids an expensive
     // full-state equality check on every push/pop.
@@ -202,13 +192,13 @@ impl PartialEq for Node {
     }
 }
 
-impl Ord for Node {
+impl Ord for FrontierEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         self.priority.cmp(&other.priority).reverse()
     }
 }
 
-impl PartialOrd for Node {
+impl PartialOrd for FrontierEntry {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }

@@ -1,12 +1,6 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::{
-    box_set::BoxSet,
-    matching::min_cost_matching,
-    math::IVector2,
-    path_finding::{normalized_area, reachable_area},
-    Map, Tiles,
-};
+use crate::{box_set::BoxSet, matching::min_matching_cost, math::IVector2, Map};
 
 use super::Solver;
 
@@ -54,47 +48,26 @@ impl State {
     }
 
     fn compute_heuristic(&self, solver: &Solver) -> i32 {
-        let goals: Vec<IVector2> = solver.map().goal_positions().iter().copied().collect();
-        let boxes: Vec<IVector2> = self.box_positions.iter().collect();
-
-        if boxes.len() != goals.len() {
+        let goals = solver.map().goal_positions();
+        let n = self.box_positions.len();
+        if n != goals.len() {
             return i32::MAX;
         }
-        if boxes.is_empty() {
+        if n == 0 {
             return 0;
         }
 
-        let dm = solver.distance_matrix();
-        let n = boxes.len();
-
-        // Flat row-major cost matrix — one allocation instead of `n + 1`.
-        let mut cost = vec![0i32; n * n];
-        for (i, b) in boxes.iter().enumerate() {
-            let row = dm.get(b);
-            for (j, g) in goals.iter().enumerate() {
-                cost[i * n + j] = row.and_then(|m| m.get(g).copied()).unwrap_or(i32::MAX);
-            }
+        let distances = solver.distance_matrix();
+        let mut cost = Vec::with_capacity(n * n);
+        for pos in &self.box_positions {
+            let row = distances.get(&pos);
+            cost.extend(goals.iter().map(|g| {
+                row.and_then(|dist| dist.get(g))
+                    .copied()
+                    .unwrap_or(i32::MAX)
+            }));
         }
-
-        match min_cost_matching(&cost, n) {
-            Some((c, _)) => c,
-            None => i32::MAX,
-        }
-    }
-
-    /// Normalizes the player position to the lexicographically smallest cell
-    /// of its reachable area (smallest `y`, then smallest `x`).
-    ///
-    /// Two states with identical box configurations and player positions in
-    /// the same reachable region collapse to the same normalized state. Used
-    /// by push-space search to deduplicate states that differ only in the
-    /// player's standing position within an open region. The exact cell chosen
-    /// doesn't matter for correctness — only that it's deterministic.
-    pub fn normalize(&mut self, map: &Map) {
-        self.player_position = normalized_area(&reachable_area(self.player_position, |position| {
-            !(map[position].intersects(Tiles::Wall) || self.box_positions.contains(&position))
-        }))
-        .unwrap();
+        min_matching_cost(&cost, n).unwrap_or(i32::MAX)
     }
 }
 
@@ -106,8 +79,8 @@ impl Hash for State {
     }
 }
 
-impl From<Map> for State {
-    fn from(map: Map) -> Self {
+impl From<&Map> for State {
+    fn from(map: &Map) -> Self {
         Self {
             player_position: map.player_position(),
             box_positions: map.box_positions().clone(),
@@ -129,7 +102,7 @@ impl From<Map> for State {
 /// answers with no warning.
 ///
 /// The contained state must already be canonical for the caller's strategy.
-/// Use `Solver::canonical_key` to construct one safely from any state.
+/// Push-space nodes normalize the player before entering a search table.
 #[derive(Clone, Debug)]
 pub struct StateKey {
     state: State,
