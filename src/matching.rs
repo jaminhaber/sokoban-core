@@ -10,13 +10,19 @@ use smallvec::{smallvec, SmallVec};
 /// and O(n) auxiliary space.
 pub fn min_cost_matching(cost: &[i32], n: usize) -> Option<(i32, Vec<usize>)> {
     let mut assignment = Vec::new();
-    let total = hungarian(cost, n, Some(&mut assignment))?;
-    Some((total, assignment))
+    let Ok(total) = hungarian(cost, n, Some(&mut assignment), || {
+        Ok::<_, std::convert::Infallible>(())
+    });
+    Some((total?, assignment))
 }
 
 /// The solver needs only the lower bound, so it can skip exporting the assignment.
-pub(crate) fn min_matching_cost(cost: &[i32], n: usize) -> Option<i32> {
-    hungarian(cost, n, None)
+pub(crate) fn min_matching_cost<E>(
+    cost: &[i32],
+    n: usize,
+    check: impl FnMut() -> Result<(), E>,
+) -> Result<Option<i32>, E> {
+    hungarian(cost, n, None, check)
 }
 
 #[derive(Clone, Default)]
@@ -28,9 +34,14 @@ struct Column {
     in_tree: bool,
 }
 
-fn hungarian(cost: &[i32], n: usize, assignment: Option<&mut Vec<usize>>) -> Option<i32> {
-    if n.checked_mul(n)? != cost.len() {
-        return None;
+fn hungarian<E>(
+    cost: &[i32],
+    n: usize,
+    assignment: Option<&mut Vec<usize>>,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<Option<i32>, E> {
+    if n.checked_mul(n) != Some(cost.len()) {
+        return Ok(None);
     }
 
     // One-based indices leave column zero as the root of each augmenting tree.
@@ -46,6 +57,7 @@ fn hungarian(cost: &[i32], n: usize, assignment: Option<&mut Vec<usize>>) -> Opt
 
         let mut current = 0;
         loop {
+            check()?;
             columns[current].in_tree = true;
             let tree_row = columns[current].row;
             let costs = &cost[(tree_row - 1) * n..tree_row * n];
@@ -71,7 +83,7 @@ fn hungarian(cost: &[i32], n: usize, assignment: Option<&mut Vec<usize>>) -> Opt
                 }
             }
             if delta == i64::MAX {
-                return None;
+                return Ok(None);
             }
 
             for col in &mut columns {
@@ -96,12 +108,35 @@ fn hungarian(cost: &[i32], n: usize, assignment: Option<&mut Vec<usize>>) -> Opt
         }
     }
 
-    let total = i32::try_from(-columns[0].potential).ok()?;
+    let Ok(total) = i32::try_from(-columns[0].potential) else {
+        return Ok(None);
+    };
     if let Some(assignment) = assignment {
         assignment.resize(n, 0);
         for (column, matched) in columns[1..].iter().enumerate() {
             assignment[matched.row - 1] = column;
         }
     }
-    Some(total)
+    Ok(Some(total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matching_propagates_cancellation_during_an_augmentation() {
+        let mut checks = 0;
+        let cost = [0; 9];
+        let cancelled = min_matching_cost(&cost, 3, || {
+            checks += 1;
+            if checks == 4 {
+                Err("cancelled")
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(cancelled, Err("cancelled"));
+        assert_eq!(min_cost_matching(&cost, 3).unwrap().0, 0);
+    }
 }

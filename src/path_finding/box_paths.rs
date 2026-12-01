@@ -6,14 +6,62 @@
 //! of box positions and [`construct_player_path`] walks the player along
 //! that sequence using [`super::astar::find_path`].
 
-use std::collections::{hash_map::Entry, HashMap, VecDeque};
+use std::{
+    collections::{hash_map, HashMap, VecDeque},
+    ops::Deref,
+};
 
 use rustc_hash::FxHashSet;
 
-use crate::{direction::Direction, map::Map, math::IVector2, tiles::Tiles};
+use crate::{direction::Direction, map::Map, math::IVector2};
 
 use super::astar::find_path;
 use super::reachability::reachable_area;
+
+type Push = (IVector2, Direction);
+
+/// Minimum push counts and the predecessor of each reachable push.
+/// Borrow the cost table as a `HashMap` for lookup and iteration, or use
+/// `into()` to take ownership of the costs when path reconstruction is complete.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BoxWaypoints {
+    origin: IVector2,
+    costs: HashMap<Push, u64>,
+    // The preceding box square is implicit in the current push direction.
+    parents: HashMap<Push, Direction>,
+}
+
+impl Deref for BoxWaypoints {
+    type Target = HashMap<Push, u64>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.costs
+    }
+}
+
+impl From<BoxWaypoints> for HashMap<Push, u64> {
+    fn from(waypoints: BoxWaypoints) -> Self {
+        waypoints.costs
+    }
+}
+
+impl<'a> IntoIterator for &'a BoxWaypoints {
+    type Item = (&'a Push, &'a u64);
+    type IntoIter = hash_map::Iter<'a, Push, u64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.costs.iter()
+    }
+}
+
+impl IntoIterator for BoxWaypoints {
+    type Item = (Push, u64);
+    type IntoIter = hash_map::IntoIter<Push, u64>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.costs.into_iter()
+    }
+}
 
 /// Calculates the waypoints for a box to move from its current position to
 /// every position it can reach via legal pushes.
@@ -30,31 +78,20 @@ use super::reachability::reachable_area;
 //      endpoint — the Manhattan heuristic stays small and most calls are
 //      faster.
 //    - Maintain the player-reachable area incrementally across iterations.
-pub fn box_move_waypoints(
-    map: &Map,
-    initial_box_position: IVector2,
-) -> HashMap<(IVector2, Direction), u64> {
+pub fn box_move_waypoints(map: &Map, initial_box_position: IVector2) -> BoxWaypoints {
     debug_assert!(
         map.box_positions().contains(&initial_box_position),
         "box position does not exist"
     );
 
-    let mut deque = VecDeque::new();
-    let mut path: HashMap<(IVector2, Direction), u64> = HashMap::new();
+    let mut waypoints = BoxWaypoints {
+        origin: initial_box_position,
+        costs: HashMap::new(),
+        parents: HashMap::new(),
+    };
+    let mut deque = VecDeque::from([(initial_box_position, map.player_position(), None, 0)]);
 
-    let player_reachable_area = reachable_area(map.player_position(), |position| {
-        position == initial_box_position || map.can_move(position)
-    });
-    for direction in Direction::iter() {
-        if !player_reachable_area.contains(&(initial_box_position - &direction.into())) {
-            continue;
-        }
-        let node = (initial_box_position, direction, 0);
-        deque.push_back(node);
-    }
-
-    while let Some((box_position, push_direction, cost)) = deque.pop_front() {
-        let player_position = box_position - &push_direction.into();
+    while let Some((box_position, player_position, previous_push, cost)) = deque.pop_front() {
         let player_reachable_area = reachable_area(player_position, |position| {
             (position == initial_box_position || map.can_move(position)) && position != box_position
         });
@@ -70,63 +107,50 @@ pub fn box_move_waypoints(
                 continue;
             }
 
-            match path.entry((new_box_position, push_direction)) {
-                Entry::Occupied(_) => continue,
-                Entry::Vacant(entry) => {
-                    entry.insert(new_cost);
+            let push = (new_box_position, push_direction);
+            if let hash_map::Entry::Vacant(entry) = waypoints.costs.entry(push) {
+                entry.insert(new_cost);
+                if let Some(parent) = previous_push {
+                    waypoints.parents.insert(push, parent);
                 }
+                deque.push_back((
+                    new_box_position,
+                    box_position,
+                    Some(push_direction),
+                    new_cost,
+                ));
             }
-            deque.push_back((new_box_position, push_direction, new_cost));
         }
     }
 
-    path
+    waypoints
 }
 
 /// Creates a path for a box to move from its current position to a target
 /// position, using a waypoints table from [`box_move_waypoints`].
-pub fn construct_box_path(
-    from: IVector2,
-    to: IVector2,
-    waypoints: &HashMap<(IVector2, Direction), u64>,
-) -> Vec<IVector2> {
-    let mut path = Vec::new();
-    let (mut current, mut direction, mut cost) = Direction::iter()
-        .filter_map(|push_direction| {
-            waypoints
-                .get(&(to, push_direction))
-                .map(|&cost| (to, push_direction, cost))
-        })
-        .min_by_key(|&(_, _, cost)| cost)
-        .unwrap_or_else(|| panic!("no box waypoint reaches {to} from {from}"));
-
-    while current != from {
-        path.push(current);
-
-        let predecessor = current - &direction.into();
-        if predecessor == from {
-            current = predecessor;
-            continue;
-        }
-
-        let previous_cost = cost
-            .checked_sub(1)
-            .expect("non-initial box waypoint must have positive cost");
-        let previous_direction = Direction::iter()
-            .find(|&push_direction| {
-                waypoints.get(&(predecessor, push_direction)) == Some(&previous_cost)
-            })
-            .unwrap_or_else(|| {
-                panic!(
-                    "box waypoint chain from {from} to {to} is missing {predecessor} at cost {previous_cost}"
-                )
-            });
-
-        current = predecessor;
-        direction = previous_direction;
-        cost = previous_cost;
+pub fn construct_box_path(from: IVector2, to: IVector2, waypoints: &BoxWaypoints) -> Vec<IVector2> {
+    assert_eq!(
+        from, waypoints.origin,
+        "waypoints belong to a different box"
+    );
+    if from == to {
+        return vec![from];
     }
-    path.push(from);
+    let mut direction = Direction::iter()
+        .filter_map(|dir| waypoints.get(&(to, dir)).map(|&cost| (dir, cost)))
+        .min_by_key(|&(_, cost)| cost)
+        .unwrap_or_else(|| panic!("no box waypoint reaches {to} from {from}"))
+        .0;
+
+    let mut current = to;
+    let mut path = vec![current];
+    loop {
+        let parent = waypoints.parents.get(&(current, direction));
+        current -= IVector2::from(direction);
+        path.push(current);
+        let Some(&prev_dir) = parent else { break };
+        direction = prev_dir;
+    }
     path.reverse();
     path
 }
@@ -145,8 +169,7 @@ pub fn construct_player_path(
         let new_player_position = box_positions[0] - direction;
         path.append(
             &mut find_path(player_position, new_player_position, |position| {
-                (position == initial_box_position
-                    || !map[position].intersects(Tiles::Wall | Tiles::Box))
+                (position == initial_box_position || map.can_move(position))
                     && position != box_positions[0]
             })
             .unwrap(),

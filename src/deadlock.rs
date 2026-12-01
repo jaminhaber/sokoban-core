@@ -10,8 +10,8 @@
 //! - `static_analysis`: properties computed once from the map alone — corner /
 //!   groove dead squares, useless dead-end floors, fully-enclosed box clusters.
 //! - `patterns`: per-push pattern checks — closed 2×2 blocks and the
-//!   conservative PI-corral check. These run after every candidate push to
-//!   prune branches the freeze check would miss.
+//!   conservative PI-corral check. The 2×2 check precedes the full freeze
+//!   check. Corral pruning runs when enabled on the solver.
 
 mod freeze;
 mod patterns;

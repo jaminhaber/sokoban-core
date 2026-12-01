@@ -195,45 +195,33 @@ impl Level {
     /// Lazily and zero-copy splits a string into groups (string slices) by
     /// empty lines (excluding empty lines within block comment), and filter out
     /// groups without map data.
-    fn split_by_group_from_str(str: &str) -> impl Iterator<Item = &str> + '_ {
-        str.split(['\n', '|']).filter_map({
-            let mut offset = 0;
-            let mut len = 0;
+    fn split_by_group_from_str(input: &str) -> impl Iterator<Item = &str> + '_ {
+        let mut lines = input.split_inclusive(['\n', '|']);
+        let mut offset = 0;
+        std::iter::from_fn(move || {
+            let mut start = offset;
             let mut in_block_comment = false;
             let mut has_map_data = false;
-            move |line| {
-                len += line.len() + 1;
-                let trimmed_line = line.trim();
-                if !in_block_comment {
-                    if trimmed_line.is_empty() || offset + len == str.len() + 1 {
-                        let group = &str[offset..offset + len - 1];
-                        offset += len;
-                        len = 0;
-                        if group.is_empty() || !has_map_data {
-                            return None;
-                        }
-                        has_map_data = false;
-                        return Some(group);
+            for line in lines.by_ref() {
+                let line_start = offset;
+                offset += line.len();
+                let trimmed = line.trim_end_matches(['\n', '|']).trim();
+                if in_block_comment {
+                    if trimmed.to_lowercase().starts_with("comment-end") {
+                        in_block_comment = false;
                     }
-                    if let Some(comment) = trimmed_line.to_lowercase().strip_prefix("comment:") {
-                        if comment.trim_start().is_empty() {
-                            // Enter block comment
-                            in_block_comment = true;
-                        }
-                        return None;
-                    }
+                } else if trimmed.is_empty() {
                     if has_map_data {
-                        return None;
+                        return Some(&input[start..line_start]);
                     }
-                    if is_xsb_string(trimmed_line) {
-                        has_map_data = true;
-                    }
-                } else if trimmed_line.to_lowercase().starts_with("comment-end") {
-                    // Exit block comment
-                    in_block_comment = false;
+                    start = offset;
+                } else if trimmed.eq_ignore_ascii_case("comment:") {
+                    in_block_comment = true;
+                } else if !has_map_data {
+                    has_map_data = is_xsb_string(trimmed);
                 }
-                None
             }
+            has_map_data.then_some(&input[start..offset])
         })
     }
 }

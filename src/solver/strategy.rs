@@ -2,6 +2,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::SearchError;
+
 /// The strategy to use when searching for a solution.
 ///
 /// Strategies are points along the speed/optimality trade-off. They differ
@@ -131,9 +133,9 @@ pub enum Terminator {
     /// Never terminate.
     #[default]
     None,
-    /// Terminate after a timeout.
+    /// Cooperative wall-clock budget covering search setup, node visits and replay.
     Timeout(Duration),
-    /// Terminate after a number of iterations.
+    /// Maximum node visits, counting each A* heap pop or IDA* visit, including the root.
     Iterations(u64),
 }
 
@@ -151,32 +153,51 @@ impl Terminator {
     }
 }
 
-/// Tracks elapsed iterations / wall-clock during a search and answers
-/// "should I stop now?" via [`Self::tick`].
+/// A search-wide deadline. Work inside a node checks time without consuming
+/// another iteration. Unlimited searches skip reading the clock.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Deadline(Option<Instant>);
+
+impl Deadline {
+    pub(super) fn check(self) -> Result<(), SearchError> {
+        if self.0.is_some_and(|end| Instant::now() >= end) {
+            Err(SearchError::Terminated)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 pub(super) struct TerminatorInner {
-    terminator: Terminator,
-    iterations: u64,
-    start_time: Instant,
+    pub(super) deadline: Deadline,
+    remaining: Option<u64>,
 }
 
 impl TerminatorInner {
-    pub(super) fn new(terminator: Terminator) -> Self {
-        Self {
-            terminator,
-            iterations: 0,
-            start_time: Instant::now(),
+    pub(super) fn new(limit: Terminator) -> Result<Self, SearchError> {
+        let mut budget = Self {
+            deadline: Deadline::default(),
+            remaining: None,
+        };
+        match limit {
+            Terminator::None => {}
+            Terminator::Iterations(0) => return Err(SearchError::Terminated),
+            Terminator::Iterations(n) => budget.remaining = Some(n),
+            Terminator::Timeout(duration) => {
+                budget.deadline = Deadline(Instant::now().checked_add(duration));
+                budget.deadline.check()?;
+            }
         }
+        Ok(budget)
     }
 
-    /// Increments the iteration counter and returns `true` if the budget is
-    /// exhausted.
-    pub(super) fn tick(&mut self) -> bool {
-        self.iterations += 1;
-        match self.terminator {
-            Terminator::None => false,
-            Terminator::Timeout(duration) => self.start_time.elapsed() >= duration,
-            Terminator::Iterations(max_iterations) => self.iterations >= max_iterations,
+    /// Reserves one node visit before the search processes it.
+    pub(super) fn tick(&mut self) -> Result<(), SearchError> {
+        self.deadline.check()?;
+        if let Some(remaining) = &mut self.remaining {
+            *remaining = remaining.checked_sub(1).ok_or(SearchError::Terminated)?;
         }
+        Ok(())
     }
 }
 
@@ -187,6 +208,26 @@ pub(super) enum IdaDfsResult {
     Found,
     /// No goal found; the next iteration should use this threshold.
     NextThreshold(i32),
-    /// The terminator requested early stop.
-    Terminated,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::solver::{Solver, Strategy};
+
+    #[test]
+    fn cancelled_preprocessing_leaves_the_cache_available_for_retry() {
+        let solver = Solver::new("#####\n#@$.#\n#####".parse().unwrap(), Strategy::Fast);
+        let expired = Deadline(Some(Instant::now()));
+        assert_eq!(solver.push_distances(expired), Err(SearchError::Terminated));
+        assert!(solver.push_distances.get().is_none());
+        solver.lower_bounds();
+        assert_eq!(
+            solver.tunnels_with_deadline(expired),
+            Err(SearchError::Terminated)
+        );
+        assert!(solver.tunnels.get().is_none());
+        let actions = solver.with_tunnel_macros(true).a_star_search().unwrap();
+        assert_eq!(actions.pushes(), 1);
+    }
 }

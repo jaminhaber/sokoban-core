@@ -1,7 +1,7 @@
 //! Reusable player flood fill for a single search.
 
-use super::state::State;
-use crate::{Direction, IVector2, Map, Tiles};
+use super::{state::State, strategy::Deadline};
+use crate::{Direction, IVector2, Map, SearchError, Tiles};
 
 pub(super) struct Reachability {
     width: usize,
@@ -44,7 +44,12 @@ impl Reachability {
     }
 
     /// Marks the reachable region and returns its smallest (y, x) coordinate.
-    pub(super) fn fill(&mut self, map: &Map, state: &State) -> IVector2 {
+    pub(super) fn fill(
+        &mut self,
+        map: &Map,
+        state: &State,
+        deadline: Deadline,
+    ) -> Result<IVector2, SearchError> {
         self.generation = self.generation.wrapping_add(1);
         if self.generation == 0 {
             self.seen.fill(0);
@@ -62,6 +67,9 @@ impl Reachability {
         let mut minimum = start;
         let mut head = 0;
         while head < self.queue.len() {
+            if head % 64 == 0 {
+                deadline.check()?;
+            }
             let pos = self.queue[head];
             head += 1;
             if (pos.y, pos.x) < (minimum.y, minimum.x) {
@@ -87,7 +95,7 @@ impl Reachability {
                 self.queue.push(next);
             }
         }
-        minimum
+        Ok(minimum)
     }
 }
 
@@ -106,7 +114,7 @@ mod tests {
         let new_box = IVector2::new(3, 1);
         let mut reach = Reachability::new(&map, true);
 
-        assert_eq!(reach.fill(&map, &state), left);
+        assert_eq!(reach.fill(&map, &state, Deadline::default()).unwrap(), left);
         assert_eq!(reach.walking_cost(&map, new_box), Some(2));
         assert_eq!(reach.walking_cost(&map, right), None);
 
@@ -114,13 +122,19 @@ mod tests {
         state.box_positions.insert(new_box);
         state.player_position = right;
         reach.generation = u32::MAX;
-        assert_eq!(reach.fill(&map, &state), old_box);
+        assert_eq!(
+            reach.fill(&map, &state, Deadline::default()).unwrap(),
+            old_box
+        );
         assert_eq!(reach.walking_cost(&map, left), None);
         assert_eq!(reach.walking_cost(&map, old_box), Some(2));
         assert_eq!(reach.walking_cost(&map, right), Some(0));
 
         let mut free_walk = Reachability::new(&map, false);
-        assert_eq!(free_walk.fill(&map, &state), old_box);
+        assert_eq!(
+            free_walk.fill(&map, &state, Deadline::default()).unwrap(),
+            old_box
+        );
         assert_eq!(free_walk.walking_cost(&map, old_box), Some(0));
         assert_eq!(free_walk.walking_cost(&map, new_box), None);
     }

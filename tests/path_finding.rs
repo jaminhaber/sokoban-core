@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use rustc_hash::FxHashSet;
 use sokoban_core::path_finding::*;
-use sokoban_core::IVector2;
+use sokoban_core::{Direction, IVector2, Map};
 
 mod utils;
 use utils::*;
@@ -46,11 +46,40 @@ fn test_box_move_waypoints() {
     let player_path = construct_player_path(&map, IVector2::new(18, 18), &box_path);
     assert_eq!(box_path.len() - 1, 124);
     assert_eq!(player_path.len() - 1, 5037);
+}
 
-    // Microban II #135 exposes a limitation of `construct_box_path`: the
-    // waypoint table does not preserve exact predecessor states, so some
-    // heavily self-overlapping paths need a richer table than this helper
-    // currently returns.
+#[test]
+fn box_preview_respects_the_players_side_of_a_corridor() {
+    let map: Map = "########\n#@  $ .#\n########".parse().unwrap();
+    let start = IVector2::new(4, 1);
+    let waypoints = box_move_waypoints(&map, start);
+    assert_eq!(
+        waypoints.get(&(IVector2::new(5, 1), Direction::Right)),
+        Some(&1)
+    );
+    assert_eq!(waypoints.get(&(IVector2::new(3, 1), Direction::Left)), None);
+    assert_eq!(construct_box_path(start, start, &waypoints), vec![start]);
+}
+
+#[test]
+fn microban_ii_135_replays_a_box_path_that_returns_to_its_origin() {
+    let mut level = load_level_from_file("assets/Microban II_135.xsb", 135);
+    let map = level.map();
+    let start = map.box_positions().iter().next().unwrap();
+    let goal = *map.goal_positions().iter().next().unwrap();
+    let waypoints = box_move_waypoints(map, start);
+    let boxes = construct_box_path(start, goal, &waypoints);
+    assert_eq!(boxes.len() - 1, 591);
+    assert!(boxes[1..].contains(&start));
+
+    let player = construct_player_path(map, map.player_position(), &boxes);
+    for step in player.windows(2) {
+        level
+            .do_action(Direction::try_from(step[1] - step[0]).unwrap())
+            .unwrap();
+    }
+    assert_eq!(level.actions().pushes(), 591);
+    assert!(level.is_solved());
 }
 
 #[test]

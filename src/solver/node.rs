@@ -6,12 +6,13 @@ use std::{cmp::Ordering, rc::Rc};
 use super::{
     reachability::Reachability,
     state::{State, StateKey},
+    strategy::Deadline,
     Solver, Strategy,
 };
 use crate::{
     deadlock::{introduces_2x2_deadlock, introduces_corral_deadlock, introduces_freeze_deadlock},
     direction::Direction,
-    Tiles,
+    SearchError, Tiles,
 };
 
 /// A generated push with the cost and lower bound used by both searches.
@@ -31,10 +32,15 @@ pub(super) struct FrontierEntry {
 }
 
 impl Node {
-    fn new(state: State, cost: i32, solver: &Solver) -> Option<Self> {
-        let heuristic = state.heuristic(solver);
+    fn new(
+        state: State,
+        cost: i32,
+        solver: &Solver,
+        deadline: Deadline,
+    ) -> Result<Option<Self>, SearchError> {
+        let heuristic = state.heuristic(solver, deadline)?;
         if heuristic == i32::MAX {
-            return None;
+            return Ok(None);
         }
         let priority = match solver.strategy() {
             Strategy::Fast => {
@@ -43,20 +49,25 @@ impl Node {
             Strategy::Greedy => heuristic,
             Strategy::OptimalPush | Strategy::OptimalMove => cost.saturating_add(heuristic),
         };
-        Some(Self {
+        Ok(Some(Self {
             state,
             cost,
             heuristic,
             priority,
-        })
+        }))
     }
 
-    pub(super) fn start(solver: &Solver, reach: &mut Reachability) -> Option<Self> {
-        let mut node = Self::new(solver.map().into(), 0, solver)?;
+    pub(super) fn start(
+        solver: &Solver,
+        reach: &mut Reachability,
+        deadline: Deadline,
+    ) -> Result<Self, SearchError> {
+        let mut node =
+            Self::new(solver.map().into(), 0, solver, deadline)?.ok_or(SearchError::NoSolution)?;
         if solver.strategy() != Strategy::OptimalMove && !node.state.box_positions.is_empty() {
-            node.state.player_position = reach.fill(solver.map(), &node.state);
+            node.state.player_position = reach.fill(solver.map(), &node.state, deadline)?;
         }
-        Some(node)
+        Ok(node)
     }
 
     /// Generates successor nodes by enumerating all legal pushes.
@@ -77,12 +88,20 @@ impl Node {
         cost: i32,
         solver: &Solver,
         reach: &mut Reachability,
-    ) -> SmallVec<[Self; 8]> {
+        deadline: Deadline,
+    ) -> Result<SmallVec<[Self; 8]>, SearchError> {
         let mut successors = SmallVec::<[Self; 8]>::new();
-        reach.fill(solver.map(), state);
+        reach.fill(solver.map(), state, deadline)?;
+        let bounds = &solver.push_distances(deadline)?.0;
+        let tunnels = if solver.tunnel_macros() {
+            Some(solver.tunnels_with_deadline(deadline)?)
+        } else {
+            None
+        };
 
         for box_position in &state.box_positions {
             for push_direction in Direction::iter() {
+                deadline.check()?;
                 let behind = box_position - &push_direction.into();
                 let Some(walk) = reach.walking_cost(solver.map(), behind) else {
                     continue;
@@ -99,7 +118,7 @@ impl Node {
                 }
 
                 // Dead-square pruning based on push-distance abstraction.
-                if !solver.lower_bounds().contains_key(&new_box_position) {
+                if !bounds.contains_key(&new_box_position) {
                     continue;
                 }
 
@@ -107,7 +126,7 @@ impl Node {
                 let mut pushes = 1;
 
                 // Tunnel macro: optionally compress forced corridor segments.
-                while solver.tunnel_macros() && solver.is_tunnel(new_box_position, push_direction) {
+                while tunnels.is_some_and(|t| t.contains(&(new_box_position, push_direction))) {
                     let next = new_box_position + &push_direction.into();
                     if !solver.map().in_bounds(next)
                         || solver.map()[next].intersects(Tiles::Wall)
@@ -159,7 +178,7 @@ impl Node {
                     Strategy::Greedy => 0,
                     _ => cost + walk + pushes,
                 };
-                if let Some(node) = Self::new(child, child_cost, solver) {
+                if let Some(node) = Self::new(child, child_cost, solver, deadline)? {
                     successors.push(node);
                 }
             }
@@ -169,7 +188,7 @@ impl Node {
         // for each child's canonical region. Move-optimal keys keep the exact player.
         if solver.strategy() != Strategy::OptimalMove {
             for child in &mut successors {
-                child.state.player_position = reach.fill(solver.map(), &child.state);
+                child.state.player_position = reach.fill(solver.map(), &child.state, deadline)?;
             }
         }
 
@@ -177,7 +196,8 @@ impl Node {
         // try the most promising branch first and short-circuit on `Found`;
         // for A* it improves cache locality of recently-pushed heap entries.
         successors.sort_by_key(|n| n.priority);
-        successors
+        deadline.check()?;
+        Ok(successors)
     }
 }
 

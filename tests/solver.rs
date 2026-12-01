@@ -676,17 +676,29 @@ fn ida_star_solves_simple_level() {
 fn search_terminator_timeout_returns_terminated() {
     use std::time::Duration;
 
-    // A non-zero timeout that's too short to solve a hard level.
-    let map = load_level_from_file("assets/BoxWorld_100.xsb", 3)
-        .map()
-        .clone();
-    let solver = Solver::new(map, Strategy::Fast)
-        .with_terminator(Terminator::Timeout(Duration::from_nanos(1)));
-    // Either we terminate due to the budget or — extremely unlikely — we
-    // happen to succeed before checking. Both outcomes are valid; only a
-    // panic would be a bug.
-    let result = solver.a_star_search();
-    assert!(matches!(result, Err(SearchError::Terminated) | Ok(_)));
+    let solver = Solver::new(TINY.parse().unwrap(), Strategy::Fast)
+        .with_terminator(Terminator::Timeout(Duration::ZERO));
+    assert_eq!(solver.a_star_search(), Err(SearchError::Terminated));
+    assert_eq!(solver.ida_star_search(), Err(SearchError::Terminated));
+    let solver = solver.with_terminator(Terminator::None);
+    assert_eq!(solver.a_star_search().unwrap().pushes(), 1);
+}
+
+#[test]
+fn iteration_limit_allows_exactly_the_configured_node_visits() {
+    for (level, required) in [("#####\n#@* #\n#####", 1), (TINY, 2)] {
+        for limit in 0..=2 {
+            let solver = Solver::new(level.parse().unwrap(), Strategy::OptimalPush)
+                .with_terminator(Terminator::Iterations(limit));
+            let expected = if limit >= required {
+                Ok(())
+            } else {
+                Err(SearchError::Terminated)
+            };
+            assert_eq!(solver.a_star_search().map(|_| ()), expected);
+            assert_eq!(solver.ida_star_search(), expected);
+        }
+    }
 }
 
 #[test]

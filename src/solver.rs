@@ -93,7 +93,7 @@ pub use strategy::{Strategy, Terminator};
 use node::{FrontierEntry, Node};
 use reachability::Reachability;
 use state::StateKey;
-use strategy::{IdaDfsResult, TerminatorInner};
+use strategy::{Deadline, IdaDfsResult, TerminatorInner};
 
 use crate::{box_set::BoxSet, direction::Direction, math::IVector2, Actions, Map, SearchError};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -316,26 +316,47 @@ impl Solver {
     /// Returns lower bounds (dead-square / min-to-any-goal) computed from push
     /// distances.
     pub fn lower_bounds(&self) -> &FxHashMap<IVector2, i32> {
-        &self.push_distances().0
+        &self
+            .push_distances(Deadline::default())
+            .expect("unlimited preprocessing")
+            .0
     }
 
     /// Returns the push distance matrix used by the matching heuristic.
     pub fn distance_matrix(&self) -> &FxHashMap<IVector2, FxHashMap<IVector2, i32>> {
-        &self.push_distances().1
+        &self
+            .push_distances(Deadline::default())
+            .expect("unlimited preprocessing")
+            .1
     }
 
     /// Returns the cached `(lower_bounds, distance_matrix)` pair, computing it
     /// on first access. Both halves come from a single pass of
     /// [`preprocess::compute_push_distances`] so the BFS work runs once.
-    fn push_distances(&self) -> &PushDistances {
-        self.push_distances
-            .get_or_init(|| preprocess::compute_push_distances(&self.map))
+    fn push_distances(&self, deadline: Deadline) -> Result<&PushDistances, SearchError> {
+        if let Some(distances) = self.push_distances.get() {
+            return Ok(distances);
+        }
+        let distances = preprocess::compute_push_distances(&self.map, deadline)?;
+        Ok(self.push_distances.get_or_init(|| distances))
     }
 
     /// Returns the tunnel macro table.
     pub fn tunnels(&self) -> &FxHashSet<(IVector2, Direction)> {
-        self.tunnels
-            .get_or_init(|| preprocess::compute_tunnels(&self.map, self.lower_bounds()))
+        self.tunnels_with_deadline(Deadline::default())
+            .expect("unlimited preprocessing")
+    }
+
+    fn tunnels_with_deadline(
+        &self,
+        deadline: Deadline,
+    ) -> Result<&FxHashSet<(IVector2, Direction)>, SearchError> {
+        if let Some(tunnels) = self.tunnels.get() {
+            return Ok(tunnels);
+        }
+        let bounds = &self.push_distances(deadline)?.0;
+        let tunnels = preprocess::compute_tunnels(&self.map, bounds, deadline)?;
+        Ok(self.tunnels.get_or_init(|| tunnels))
     }
 
     /// Returns whether `(box_pos, dir)` is a tunnel macro step.
@@ -382,8 +403,9 @@ impl Solver {
     /// - [`SearchError::Terminated`] — the configured [`Terminator`]'s
     ///   wall-clock or iteration budget was exhausted.
     pub fn a_star_search(&self) -> Result<Actions, SearchError> {
+        let mut terminator = TerminatorInner::new(self.terminator)?;
         let mut reach = Reachability::new(&self.map, self.strategy == Strategy::OptimalMove);
-        let start = Node::start(self, &mut reach).ok_or(SearchError::NoSolution)?;
+        let start = Node::start(self, &mut reach, terminator.deadline)?;
         let start_key = Rc::new(StateKey::new(start.state));
         let mut records = SearchRecords::default();
         records.insert(
@@ -398,24 +420,25 @@ impl Solver {
             cost: 0,
             priority: start.priority,
         }]);
-        let mut terminator = TerminatorInner::new(self.terminator);
 
         while let Some(entry) = heap.pop() {
-            if terminator.tick() {
-                return Err(SearchError::Terminated);
-            }
+            terminator.tick()?;
             if records[&entry.key].cost != entry.cost {
                 continue;
             }
 
             let state = entry.key.state();
             if state.is_solved(self) {
-                return Ok(reconstruct::actions_from_chain(
-                    &self.map, &entry.key, &records,
-                ));
+                return reconstruct::actions_from_chain(
+                    &self.map,
+                    &entry.key,
+                    &records,
+                    terminator.deadline,
+                );
             }
 
-            for child in Node::successors(state, entry.cost, self, &mut reach) {
+            for child in Node::successors(state, entry.cost, self, &mut reach, terminator.deadline)?
+            {
                 let candidate = StateKey::new(child.state);
                 let key = match records.get_key_value(&candidate) {
                     Some((_, record)) if record.cost <= child.cost => continue,
@@ -437,6 +460,7 @@ impl Solver {
             }
         }
 
+        terminator.deadline.check()?;
         Err(SearchError::NoSolution)
     }
 
@@ -478,16 +502,15 @@ impl Solver {
     /// - [`SearchError::NoSolution`] — exhausted all reachable thresholds.
     /// - [`SearchError::Terminated`] — the [`Terminator`] budget triggered.
     pub fn ida_star_search(&self) -> Result<(), SearchError> {
+        let mut terminator = TerminatorInner::new(self.terminator)?;
         let mut reach = Reachability::new(&self.map, self.strategy == Strategy::OptimalMove);
-        let start = Node::start(self, &mut reach).ok_or(SearchError::NoSolution)?;
+        let start = Node::start(self, &mut reach, terminator.deadline)?;
         let mut threshold = start.heuristic;
-        let mut terminator = TerminatorInner::new(self.terminator);
         let mut visited = FxHashSet::default();
 
         loop {
-            match self.ida_dfs(&start, threshold, &mut visited, &mut terminator, &mut reach) {
+            match self.ida_dfs(&start, threshold, &mut visited, &mut terminator, &mut reach)? {
                 IdaDfsResult::Found => return Ok(()),
-                IdaDfsResult::Terminated => return Err(SearchError::Terminated),
                 IdaDfsResult::NextThreshold(next) => {
                     if next == i32::MAX {
                         return Err(SearchError::NoSolution);
@@ -510,37 +533,31 @@ impl Solver {
         visited: &mut FxHashSet<StateKey>,
         terminator: &mut TerminatorInner,
         reach: &mut Reachability,
-    ) -> IdaDfsResult {
-        if terminator.tick() {
-            return IdaDfsResult::Terminated;
-        }
+    ) -> Result<IdaDfsResult, SearchError> {
+        terminator.tick()?;
 
         // IDA* uses the unweighted lower bound even when Fast orders children
         // by weighted priority.
         let f = node.cost.saturating_add(node.heuristic);
         if f > threshold {
-            return IdaDfsResult::NextThreshold(f);
+            return Ok(IdaDfsResult::NextThreshold(f));
         }
         if node.state.is_solved(self) {
-            return IdaDfsResult::Found;
+            return Ok(IdaDfsResult::Found);
         }
 
         let key = StateKey::new(node.state.clone());
         if !visited.insert(key.clone()) {
             // Cycle on the current DFS path; ignore.
-            return IdaDfsResult::NextThreshold(i32::MAX);
+            return Ok(IdaDfsResult::NextThreshold(i32::MAX));
         }
 
         let mut min_next = i32::MAX;
-        for succ in Node::successors(&node.state, node.cost, self, reach) {
-            match self.ida_dfs(&succ, threshold, visited, terminator, reach) {
+        for succ in Node::successors(&node.state, node.cost, self, reach, terminator.deadline)? {
+            match self.ida_dfs(&succ, threshold, visited, terminator, reach)? {
                 IdaDfsResult::Found => {
                     visited.remove(&key);
-                    return IdaDfsResult::Found;
-                }
-                IdaDfsResult::Terminated => {
-                    visited.remove(&key);
-                    return IdaDfsResult::Terminated;
+                    return Ok(IdaDfsResult::Found);
                 }
                 IdaDfsResult::NextThreshold(t) => {
                     if t < min_next {
@@ -551,6 +568,6 @@ impl Solver {
         }
 
         visited.remove(&key);
-        IdaDfsResult::NextThreshold(min_next)
+        Ok(IdaDfsResult::NextThreshold(min_next))
     }
 }

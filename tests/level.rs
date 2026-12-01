@@ -338,3 +338,34 @@ const MICROBAN_3_RLE: &str = "--4#|3#--4#|#5-$-#|#-#--#$-#|#-.-.#@-#|9#";
 
 // Microban II #132
 const MICROBAN2_132_RLE: &str = "18-5#|12-5#-#3-#|12-#3-3#-#-#|6-5#-#-#7-#|5#-#3-#-#3-4#-##|#3-3#-#-#-3#-#--#-#|#-#4-@--#3-#-#--#-3#|#3-4#$6#-4#3-#|3#-#--#-.6-#4-#-#|--#-#--#--##--#4-#3-#|-##-5#--##4-#-5#|-#9-##--3#-#|-#-#-3#-#--5#--#-5#|-#3-#-#4-#-#4-#-#3-#|-5#-#--5#--#-3#-#-#|7-#-3#--##9-#|3-5#-#4-##--5#-##|3-#3-#4-#--##--#--#-#|3-#-#4-#8-#--#-3#|3-#3-4#-6#-4#3-#|3-3#-#--#-#3-#7-#-#|5-#-#--#-3#-#-#-3#3-#|4-##-4#3-#-#3-#-5#|4-#7-#-#-5#|4-#-#-3#3-#|4-#3-#-5#|4-5#";
+
+#[test]
+fn final_block_comment_is_flushed_with_or_without_a_trailing_newline() {
+    let board = "#####\n#@$.#\n#####";
+    let last = format!("{board}\ncomment:\nfirst paragraph\n\nsecond paragraph\ncomment-end:");
+    let expected = vec![
+        board.parse::<Level>().unwrap(),
+        last.parse::<Level>().unwrap(),
+    ];
+    for ending in ["", "\n", "\r\n"] {
+        let pack = format!("{board}\n\n{last}{ending}");
+        assert_eq!(
+            Level::load_from_str(&pack)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            Level::load_from_reader(pack.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(Level::load_nth_from_str(&pack, 2).unwrap(), expected[1]);
+    }
+    let unterminated = format!("{board}\ncomment:\nstill open");
+    assert_eq!(
+        Level::load_from_str(&unterminated).last().unwrap(),
+        Err(ParseLevelError::UnterminatedBlockComment)
+    );
+}

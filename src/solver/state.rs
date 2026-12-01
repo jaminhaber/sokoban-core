@@ -1,8 +1,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::{box_set::BoxSet, matching::min_matching_cost, math::IVector2, Map};
+use crate::{box_set::BoxSet, matching::min_matching_cost, math::IVector2, Map, SearchError};
 
-use super::Solver;
+use super::{strategy::Deadline, Solver};
 
 /// A Sokoban state: where the player and every box currently sit.
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -37,29 +37,36 @@ impl State {
     /// The result is cached by box configuration on the solver, since the
     /// matching depends only on box positions and many states share the same
     /// `BoxSet` during a search.
-    pub fn heuristic(&self, solver: &Solver) -> i32 {
+    pub(super) fn heuristic(
+        &self,
+        solver: &Solver,
+        deadline: Deadline,
+    ) -> Result<i32, SearchError> {
+        deadline.check()?;
         if let Some(cached) = solver.cached_heuristic(&self.box_positions) {
-            return cached;
+            return Ok(cached);
         }
 
-        let h = self.compute_heuristic(solver);
+        let h = self.compute_heuristic(solver, deadline)?;
+        deadline.check()?;
         solver.cache_heuristic(self.box_positions.clone(), h);
-        h
+        Ok(h)
     }
 
-    fn compute_heuristic(&self, solver: &Solver) -> i32 {
+    fn compute_heuristic(&self, solver: &Solver, deadline: Deadline) -> Result<i32, SearchError> {
         let goals = solver.map().goal_positions();
         let n = self.box_positions.len();
         if n != goals.len() {
-            return i32::MAX;
+            return Ok(i32::MAX);
         }
         if n == 0 {
-            return 0;
+            return Ok(0);
         }
 
-        let distances = solver.distance_matrix();
+        let distances = &solver.push_distances(deadline)?.1;
         let mut cost = Vec::with_capacity(n * n);
         for pos in &self.box_positions {
+            deadline.check()?;
             let row = distances.get(&pos);
             cost.extend(goals.iter().map(|g| {
                 row.and_then(|dist| dist.get(g))
@@ -67,7 +74,7 @@ impl State {
                     .unwrap_or(i32::MAX)
             }));
         }
-        min_matching_cost(&cost, n).unwrap_or(i32::MAX)
+        Ok(min_matching_cost(&cost, n, || deadline.check())?.unwrap_or(i32::MAX))
     }
 }
 
