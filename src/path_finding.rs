@@ -17,6 +17,6 @@ mod reachability;
 
 pub use astar::{find_path, player_move_path, FIND_PATH_MAX_EXPANSIONS};
 pub use box_paths::{
-    box_move_waypoints, construct_box_path, construct_player_path, pushable_boxes,
+    box_move_waypoints, construct_box_path, construct_player_path, pushable_boxes, BoxWaypoints,
 };
 pub use reachability::{normalized_area, reachable_area, reachable_area_with_distances};

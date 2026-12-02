@@ -327,7 +327,7 @@ fn optimal_move_yields_no_more_moves_than_fast() {
 
 #[test]
 fn optimal_move_matches_takaken_microban_minimums() {
-    let fast_case_level_numbers = [1, 2, 3, 4, 5, 9, 17, 21, 30, 44];
+    let fast_case_level_numbers = [1, 2, 3, 4, 5, 9, 17, 21, 30, 44, 95];
 
     for &(level_no, expected_moves) in TAKAKEN_MICROBAN_MIN_MOVES
         .iter()
@@ -651,6 +651,21 @@ fn distance_matrix_then_lower_bounds_are_consistent() {
 }
 
 #[test]
+fn twenty_three_boxes_one_push() {
+    let row = format!("#@$.{}#", "*".repeat(22));
+    let wall = "#".repeat(row.len());
+    let mut level = Level::from_str(&format!("{wall}\n{row}\n{wall}")).unwrap();
+    let solver = Solver::new(level.map().clone(), Strategy::OptimalPush);
+    assert_eq!(solver.ida_star_search(), Ok(()));
+    let solution = solver.a_star_search().unwrap();
+    assert_eq!((solution.moves(), solution.pushes()), (1, 1));
+    level
+        .do_actions(solution.iter().map(|action| action.direction()))
+        .unwrap();
+    assert!(level.is_solved());
+}
+
+#[test]
 fn ida_star_solves_simple_level() {
     let map = Level::from_str(TINY).unwrap().map().clone();
     let solver = Solver::new(map, Strategy::OptimalPush);
@@ -661,17 +676,29 @@ fn ida_star_solves_simple_level() {
 fn search_terminator_timeout_returns_terminated() {
     use std::time::Duration;
 
-    // A non-zero timeout that's too short to solve a hard level.
-    let map = load_level_from_file("assets/BoxWorld_100.xsb", 3)
-        .map()
-        .clone();
-    let solver = Solver::new(map, Strategy::Fast)
-        .with_terminator(Terminator::Timeout(Duration::from_nanos(1)));
-    // Either we terminate due to the budget or — extremely unlikely — we
-    // happen to succeed before checking. Both outcomes are valid; only a
-    // panic would be a bug.
-    let result = solver.a_star_search();
-    assert!(matches!(result, Err(SearchError::Terminated) | Ok(_)));
+    let solver = Solver::new(TINY.parse().unwrap(), Strategy::Fast)
+        .with_terminator(Terminator::Timeout(Duration::ZERO));
+    assert_eq!(solver.a_star_search(), Err(SearchError::Terminated));
+    assert_eq!(solver.ida_star_search(), Err(SearchError::Terminated));
+    let solver = solver.with_terminator(Terminator::None);
+    assert_eq!(solver.a_star_search().unwrap().pushes(), 1);
+}
+
+#[test]
+fn iteration_limit_allows_exactly_the_configured_node_visits() {
+    for (level, required) in [("#####\n#@* #\n#####", 1), (TINY, 2)] {
+        for limit in 0..=2 {
+            let solver = Solver::new(level.parse().unwrap(), Strategy::OptimalPush)
+                .with_terminator(Terminator::Iterations(limit));
+            let expected = if limit >= required {
+                Ok(())
+            } else {
+                Err(SearchError::Terminated)
+            };
+            assert_eq!(solver.a_star_search().map(|_| ()), expected);
+            assert_eq!(solver.ida_star_search(), expected);
+        }
+    }
 }
 
 #[test]

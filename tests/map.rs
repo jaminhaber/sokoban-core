@@ -482,3 +482,19 @@ const WORLDCUP2014: &str = r#"
     ---#--#-###########----
     -------#--######-------
 "#;
+
+#[test]
+fn checked_tile_access_rejects_positions_that_flatten_into_another_row() {
+    let mut map = Map::with_dimensions(IVector2::new(3, 2));
+    for position in [
+        IVector2::new(3, 0),
+        IVector2::new(-1, 1),
+        IVector2::new(0, 2),
+    ] {
+        assert!(map.get(position).is_none());
+        assert!(map.get_mut(position).is_none());
+    }
+    let valid = IVector2::new(0, 1);
+    *map.get_mut(valid).unwrap() = Tiles::Goal;
+    assert_eq!(map.get(valid), Some(&Tiles::Goal));
+}

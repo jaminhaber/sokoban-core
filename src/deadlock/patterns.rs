@@ -1,11 +1,10 @@
 //! Per-push pattern-based deadlock checks.
 //!
 //! These are called by the search after each candidate push, on the
-//! post-push state. They reject branches that the freeze check alone misses:
+//! post-push state.
 //!
 //! - [`introduces_2x2_deadlock`]: O(1) check for the four 2×2 blocks containing
-//!   the just-pushed box. Catches closed-diagonal clusters where the freeze
-//!   recursion would short-circuit at a wall-blocked box.
+//!   the just-pushed box, before inspecting the full frozen component.
 //! - [`introduces_corral_deadlock`]: a sound but conservative form of PI-corral
 //!   pruning. Detects when the push has trapped the box in a region the player
 //!   can no longer enter or change.
@@ -20,10 +19,8 @@ use crate::{
 ///
 /// Such a block is a *closed-diagonal* deadlock: every box in the 2×2 has its
 /// two in-block neighbors blocked (by box or wall on each axis), so none of
-/// them can ever be pushed out. The recursive freeze check normally catches
-/// this, but it can short-circuit at the first wall-blocked box without
-/// visiting the whole frozen cluster, missing off-goal members elsewhere in
-/// the same 2×2. This O(1) check fills that gap.
+/// them can ever be pushed out. Testing these four local patterns can reject
+/// the push before computing the full frozen component.
 ///
 /// Only the four 2×2 blocks that contain `box_position` are inspected, since
 /// no other 2×2 block could change because of this push.

@@ -1,109 +1,100 @@
-//! Freeze deadlock detection.
-//!
-//! A box is *frozen* if both its movement axes are blocked — by walls or by
-//! other frozen boxes (recursively). A configuration is a freeze deadlock if
-//! any frozen box is off-goal: that box is permanently stuck and the puzzle
-//! can no longer be solved.
+//! Freeze deadlocks caused by walls and mutually blocking boxes.
 
 use std::collections::HashSet;
 
+use smallvec::SmallVec;
+
 use crate::{box_set::BoxSet, direction::Direction, map::Map, math::IVector2, tiles::Tiles};
 
-/// Returns `true` iff pushing a box to `box_position` creates a freeze
-/// deadlock.
-///
-/// A freeze deadlock occurs when a connected group of mutually immovable boxes
-/// (the *frozen component*) contains at least one box that is not on a goal:
-/// that box is permanently stuck off-goal, so the puzzle can no longer be
-/// solved.
-///
-/// Importantly, it is not sufficient to check that the *pushed* box is on a
-/// goal. Pushing onto a goal can freeze a neighbor that is off-goal, which is
-/// still a deadlock. This helper walks the whole frozen component and reports
-/// a deadlock if any member is off-goal.
+/// A push along an axis needs both the destination and the standing square.
+/// Ignoring player access deliberately gives the box every chance to escape.
+fn has_open_axis(map: &Map, position: IVector2, boxes: &BoxSet) -> bool {
+    let free = |p| map.in_bounds(p) && !map[p].intersects(Tiles::Wall) && !boxes.contains(&p);
+    [IVector2::unit_x(), IVector2::unit_y()]
+        .into_iter()
+        .any(|axis| free(position - axis) && free(position + axis))
+}
+
+/// Peel away any box that could move if the player could stand anywhere.
+/// Only neighbors of a removed box can acquire a newly open axis. At the
+/// fixed point no remaining box can make the first push out of the group.
+fn frozen_boxes(map: &Map, boxes: &BoxSet) -> BoxSet {
+    let mut remaining = boxes.clone();
+    let mut removed = SmallVec::<[IVector2; 16]>::new();
+    for position in boxes {
+        if has_open_axis(map, position, &remaining) {
+            remaining.remove(position);
+            removed.push(position);
+        }
+    }
+    while let Some(position) = removed.pop() {
+        for dir in Direction::iter() {
+            let neighbor = position + IVector2::from(dir);
+            if map.in_bounds(neighbor)
+                && remaining.contains(&neighbor)
+                && has_open_axis(map, neighbor, &remaining)
+            {
+                remaining.remove(neighbor);
+                removed.push(neighbor);
+            }
+        }
+    }
+    remaining
+}
+
+/// Returns only the frozen boxes connected to the pushed box. Movable
+/// neighbors and frozen boxes elsewhere cannot establish a deadlock here.
+fn frozen_component(map: &Map, position: IVector2, boxes: &BoxSet) -> SmallVec<[IVector2; 8]> {
+    debug_assert!(boxes.contains(&position));
+    let mut component = SmallVec::<[IVector2; 8]>::new();
+    if has_open_axis(map, position, boxes) {
+        return component;
+    }
+    let mut frozen = frozen_boxes(map, boxes);
+    if frozen.remove(position) {
+        component.push(position);
+    }
+    let mut head = 0;
+    while head < component.len() {
+        let current = component[head];
+        head += 1;
+        for dir in Direction::iter() {
+            let neighbor = current + IVector2::from(dir);
+            if map.in_bounds(neighbor) && frozen.remove(neighbor) {
+                component.push(neighbor);
+            }
+        }
+    }
+    component
+}
+
+/// Returns whether the pushed box belongs to a frozen group containing an
+/// off-goal box. A group entirely on goals is already in a solved position.
 pub fn introduces_freeze_deadlock(
     map: &Map,
     box_position: IVector2,
     box_positions: &BoxSet,
 ) -> bool {
-    let mut frozen = HashSet::new();
-    if !is_freeze_deadlock(map, box_position, box_positions, &mut frozen) {
-        return false;
-    }
-    frozen.iter().any(|p| !map[*p].intersects(Tiles::Goal))
+    frozen_component(map, box_position, box_positions)
+        .iter()
+        .any(|&p| !map[p].intersects(Tiles::Goal))
 }
 
-/// Checks if the given box position is a freeze deadlock.
-///
-/// On return, `visited` contains the connected component of mutually-frozen
-/// boxes — useful to the caller for further analysis (e.g. checking goal
-/// status of every frozen member, as [`introduces_freeze_deadlock`] does).
+/// Checks whether the box is frozen by walls and other boxes. If so, adds
+/// its connected component of frozen boxes to `visited`.
 pub fn is_freeze_deadlock(
     map: &Map,
     box_position: IVector2,
     box_positions: &BoxSet,
     visited: &mut HashSet<IVector2>,
 ) -> bool {
-    debug_assert!(box_positions.contains(&box_position));
-
-    if !visited.insert(box_position) {
-        return true;
-    }
-
-    for direction in [
-        Direction::Up,
-        Direction::Down,
-        Direction::Left,
-        Direction::Right,
-    ]
-    .chunks(2)
-    {
-        let neighbors = [
-            box_position + &direction[0].into(),
-            box_position + &direction[1].into(),
-        ];
-
-        // Axis blocked by the map edge? Treat out-of-bounds the same as a
-        // wall: the box cannot be pushed past the edge of the map. This also
-        // protects the wall checks below from indexing the map at an invalid
-        // position. Production levels always have a wall perimeter, but
-        // `is_freeze_deadlock` is `pub` and callers may construct malformed
-        // maps via `Map::with_dimensions` plus manual setup.
-        if !map.in_bounds(neighbors[0]) || !map.in_bounds(neighbors[1]) {
-            continue;
-        }
-
-        // Axis blocked by walls?
-        if map[neighbors[0]].intersects(Tiles::Wall) || map[neighbors[1]].intersects(Tiles::Wall) {
-            continue;
-        }
-
-        // Axis blocked by frozen-box neighbors? Both subtrees must be
-        // explored regardless of short-circuit so that `visited` accumulates
-        // the full frozen cluster — `introduces_freeze_deadlock` walks
-        // `visited` looking for off-goal members, and a missed neighbor
-        // could hide an off-goal box.
-        let blocked_by_neighbor_0 = box_positions.contains(&neighbors[0])
-            && is_freeze_deadlock(map, neighbors[0], box_positions, visited);
-        let blocked_by_neighbor_1 = box_positions.contains(&neighbors[1])
-            && is_freeze_deadlock(map, neighbors[1], box_positions, visited);
-        if blocked_by_neighbor_0 || blocked_by_neighbor_1 {
-            continue;
-        }
-
-        return false;
-    }
-    true
+    let component = frozen_component(map, box_position, box_positions);
+    let frozen = !component.is_empty();
+    visited.extend(component);
+    frozen
 }
 
-/// Calculates the positions of useless boxes — boxes that are already frozen
-/// in the initial configuration. Used during map normalization to convert
-/// such cells into walls (since they can never move).
+/// Calculates all boxes frozen in the initial configuration.
 pub fn calculate_useless_boxes(map: &Map) -> HashSet<IVector2> {
-    map.box_positions()
-        .iter()
-        .filter(|&position| {
-            is_freeze_deadlock(map, position, map.box_positions(), &mut HashSet::new())
-        })
-        .collect()
+    frozen_boxes(map, map.box_positions()).iter().collect()
 }

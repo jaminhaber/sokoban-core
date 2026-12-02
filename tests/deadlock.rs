@@ -79,3 +79,53 @@ fn useless_boxes_for_unfrozen_initial_state_is_empty() {
     // Frozen-on-goal boxes are flagged too — but Microban #1 doesn't have any.
     assert!(deadlock::calculate_useless_boxes(map).is_empty());
 }
+
+#[test]
+fn movable_off_goal_neighbor_of_a_frozen_goal_block() {
+    // Microban #95 after move 24 of its 25-move solution. The four central
+    // boxes are frozen on goals. The box immediately to their left can still
+    // be pushed up onto the last goal.
+    let map = Map::from_str(
+        "########\n#      #\n# .  * #\n# $**  #\n# @**  #\n# *  * #\n#      #\n########",
+    )
+    .unwrap();
+    let pushed = IVector2::new(3, 3);
+    let mut frozen = HashSet::new();
+    assert!(deadlock::is_freeze_deadlock(
+        &map,
+        pushed,
+        map.box_positions(),
+        &mut frozen
+    ));
+    assert_eq!(
+        frozen,
+        HashSet::from([
+            pushed,
+            IVector2::new(4, 3),
+            IVector2::new(3, 4),
+            IVector2::new(4, 4),
+        ])
+    );
+    assert!(!deadlock::introduces_freeze_deadlock(
+        &map,
+        pushed,
+        map.box_positions()
+    ));
+}
+
+#[test]
+fn removing_a_movable_neighbor_opens_an_axis() {
+    let map = Map::from_str("#######\n#  .  #\n#@$$  #\n### . #\n#######").unwrap();
+    // The left box has no immediate push. The right box can move vertically,
+    // after which the left box has an open horizontal axis.
+    let left = IVector2::new(2, 2);
+    let mut frozen = HashSet::new();
+    assert!(!deadlock::is_freeze_deadlock(
+        &map,
+        left,
+        map.box_positions(),
+        &mut frozen
+    ));
+    assert!(frozen.is_empty());
+    assert!(deadlock::calculate_useless_boxes(&map).is_empty());
+}

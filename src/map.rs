@@ -325,15 +325,13 @@ impl Map {
 
     /// Returns tiles at the specified position or `None` if out of bounds.
     pub fn get(&self, position: IVector2) -> Option<&Tiles> {
-        self.data
-            .get((position.y * self.dimensions.x + position.x) as usize)
+        self.in_bounds(position).then(|| &self[position])
     }
 
     /// Returns a mutable reference to tiles at the specified position or `None`
     /// if out of bounds.
     pub fn get_mut(&mut self, position: IVector2) -> Option<&mut Tiles> {
-        self.data
-            .get_mut((position.y * self.dimensions.x + position.x) as usize)
+        self.in_bounds(position).then(|| &mut self[position])
     }
 
     /// Returns tiles at the specified position, without doing bounds checking.

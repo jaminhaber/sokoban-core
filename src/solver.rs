@@ -26,8 +26,8 @@
 //!
 //! | | A* | IDA* |
 //! |---|---|---|
-//! | Memory | grows with reachable state space (potentially GB) | O(solution depth) |
-//! | Time | typically faster — never re-expands a state | re-expands states across iterations |
+//! | Memory | grows with reachable state space (potentially GB) | current DFS path and siblings, plus the heuristic cache |
+//! | Time | reopens a state when its best cost improves | re-expands states across iterations |
 //! | Returns | the [`Actions`] sequence | only `Ok(())` |
 //! | Use when | enough RAM, want the actual moves | A* is OOMing, or you only need solvability |
 //!
@@ -83,21 +83,24 @@
 
 mod node;
 mod preprocess;
+mod reachability;
 mod reconstruct;
 mod state;
 mod strategy;
 
 pub use strategy::{Strategy, Terminator};
 
-use node::Node;
-use state::{State, StateKey};
-use strategy::{IdaDfsResult, TerminatorInner};
+use node::{FrontierEntry, Node};
+use reachability::Reachability;
+use state::StateKey;
+use strategy::{Deadline, IdaDfsResult, TerminatorInner};
 
 use crate::{box_set::BoxSet, direction::Direction, math::IVector2, Actions, Map, SearchError};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     cell::{OnceCell, RefCell},
     collections::BinaryHeap,
+    rc::Rc,
 };
 
 /// Maximum number of heuristic-cache entries before a wholesale flush. At
@@ -108,6 +111,13 @@ const HEURISTIC_CACHE_LIMIT: usize = 1_000_000;
 type LowerBounds = FxHashMap<IVector2, i32>;
 type DistanceMatrix = FxHashMap<IVector2, FxHashMap<IVector2, i32>>;
 type PushDistances = (LowerBounds, DistanceMatrix);
+
+struct SearchRecord {
+    cost: i32,
+    parent: Option<Rc<StateKey>>,
+}
+
+type SearchRecords = FxHashMap<Rc<StateKey>, SearchRecord>;
 
 /// A solver for the Sokoban problem.
 ///
@@ -160,7 +170,7 @@ pub struct Solver {
     // depends only on box positions (player position is irrelevant), so the
     // same h-value applies to every state with the same `BoxSet`. A* and IDA*
     // visit each `BoxSet` many times, often with different player positions or
-    // along different paths; this avoids paying the O(n·2ⁿ) matching cost on
+    // along different paths; this avoids paying the O(n³) matching cost on
     // every revisit. Wrapped in `RefCell` because `State::heuristic` is called
     // through `&Solver`.
     heuristic_cache: RefCell<FxHashMap<BoxSet, i32>>,
@@ -306,50 +316,52 @@ impl Solver {
     /// Returns lower bounds (dead-square / min-to-any-goal) computed from push
     /// distances.
     pub fn lower_bounds(&self) -> &FxHashMap<IVector2, i32> {
-        &self.push_distances().0
+        &self
+            .push_distances(Deadline::default())
+            .expect("unlimited preprocessing")
+            .0
     }
 
     /// Returns the push distance matrix used by the matching heuristic.
     pub fn distance_matrix(&self) -> &FxHashMap<IVector2, FxHashMap<IVector2, i32>> {
-        &self.push_distances().1
+        &self
+            .push_distances(Deadline::default())
+            .expect("unlimited preprocessing")
+            .1
     }
 
     /// Returns the cached `(lower_bounds, distance_matrix)` pair, computing it
     /// on first access. Both halves come from a single pass of
     /// [`preprocess::compute_push_distances`] so the BFS work runs once.
-    fn push_distances(&self) -> &PushDistances {
-        self.push_distances
-            .get_or_init(|| preprocess::compute_push_distances(&self.map))
+    fn push_distances(&self, deadline: Deadline) -> Result<&PushDistances, SearchError> {
+        if let Some(distances) = self.push_distances.get() {
+            return Ok(distances);
+        }
+        let distances = preprocess::compute_push_distances(&self.map, deadline)?;
+        Ok(self.push_distances.get_or_init(|| distances))
     }
 
     /// Returns the tunnel macro table.
     pub fn tunnels(&self) -> &FxHashSet<(IVector2, Direction)> {
-        self.tunnels
-            .get_or_init(|| preprocess::compute_tunnels(&self.map, self.lower_bounds()))
+        self.tunnels_with_deadline(Deadline::default())
+            .expect("unlimited preprocessing")
+    }
+
+    fn tunnels_with_deadline(
+        &self,
+        deadline: Deadline,
+    ) -> Result<&FxHashSet<(IVector2, Direction)>, SearchError> {
+        if let Some(tunnels) = self.tunnels.get() {
+            return Ok(tunnels);
+        }
+        let bounds = &self.push_distances(deadline)?.0;
+        let tunnels = preprocess::compute_tunnels(&self.map, bounds, deadline)?;
+        Ok(self.tunnels.get_or_init(|| tunnels))
     }
 
     /// Returns whether `(box_pos, dir)` is a tunnel macro step.
     pub fn is_tunnel(&self, box_pos: IVector2, dir: Direction) -> bool {
         self.tunnels().contains(&(box_pos, dir))
-    }
-
-    /// Canonicalizes `state` and returns a transposition-table key for it.
-    ///
-    /// Push-space strategies normalize the player position before keying so
-    /// that two states with the player in different cells of the same
-    /// reachable region are treated as the same state. Move-optimal search
-    /// keeps the exact player position, since walking distance from there
-    /// affects future move cost.
-    ///
-    /// The returned key caches a 64-bit hash for fast hash-map lookups
-    /// while comparing the full state on equality, so it is safe against
-    /// birthday-bound hash collisions.
-    fn canonical_key(&self, state: &State) -> StateKey {
-        let mut s = state.clone();
-        if self.strategy != Strategy::OptimalMove {
-            s.normalize(&self.map);
-        }
-        StateKey::new(s)
     }
 }
 
@@ -368,8 +380,8 @@ impl Solver {
     /// 1. A `BinaryHeap` open-list keyed on `f = g + w·h`, where `g` is the
     ///    cost-to-come (pushes / moves / 0 depending on the [`Strategy`]) and
     ///    `h` is the bipartite-matching heuristic.
-    /// 2. A `best_g` transposition table keyed on a collision-safe canonical
-    ///    state key, so already-better-explored states are skipped.
+    /// 2. One record per canonical state stores its best cost and parent. Full
+    ///    state equality distinguishes hash collisions.
     /// 3. **Reopening** — when a cheaper path to a known state is found, the
     ///    state is requeued. Reopening is required for correctness with
     ///    non-uniform edge costs (move-optimal search) and is still useful in
@@ -380,8 +392,8 @@ impl Solver {
     ///
     /// # Memory
     ///
-    /// Both `best_g` and `parent` grow with the number of distinct states
-    /// expanded — potentially hundreds of MB to several GB on hard levels.
+    /// The search table owns one full key per discovered state. Heap entries
+    /// and parent links share these keys. Hard levels can still use substantial memory.
     /// If memory matters more than time, use [`Solver::ida_star_search`].
     ///
     /// # Errors
@@ -391,57 +403,64 @@ impl Solver {
     /// - [`SearchError::Terminated`] — the configured [`Terminator`]'s
     ///   wall-clock or iteration budget was exhausted.
     pub fn a_star_search(&self) -> Result<Actions, SearchError> {
-        let mut heap = BinaryHeap::new();
+        let mut terminator = TerminatorInner::new(self.terminator)?;
+        let mut reach = Reachability::new(&self.map, self.strategy == Strategy::OptimalMove);
+        let start = Node::start(self, &mut reach, terminator.deadline)?;
+        let start_key = Rc::new(StateKey::new(start.state));
+        let mut records = SearchRecords::default();
+        records.insert(
+            Rc::clone(&start_key),
+            SearchRecord {
+                cost: 0,
+                parent: None,
+            },
+        );
+        let mut heap = BinaryHeap::from([FrontierEntry {
+            key: start_key,
+            cost: 0,
+            priority: start.priority,
+        }]);
 
-        // Best known cost-to-come g(key). The key carries the full canonical
-        // state, so collisions are impossible.
-        let mut best_g: FxHashMap<StateKey, i32> = FxHashMap::default();
-        let mut parent: FxHashMap<StateKey, StateKey> = FxHashMap::default();
-
-        let start: State = self.map.clone().into();
-        let start_node = Node::new(start, 0, 0, self);
-        let start_key = StateKey::new(start_node.state.clone());
-
-        best_g.insert(start_key, 0);
-        heap.push(start_node);
-
-        let mut terminator = TerminatorInner::new(self.terminator);
-
-        while let Some(node) = heap.pop() {
-            if terminator.tick() {
-                return Err(SearchError::Terminated);
-            }
-
-            let g_here = self.node_g(&node);
-            let node_key = StateKey::new(node.state.clone());
-
-            // Stale: another path to this state was found cheaper after we
-            // queued this node. Skip — we'll process the cheaper path's copy.
-            if best_g.get(&node_key).copied() != Some(g_here) {
+        while let Some(entry) = heap.pop() {
+            terminator.tick()?;
+            if records[&entry.key].cost != entry.cost {
                 continue;
             }
 
-            if node.state.is_solved(self) {
-                return Ok(reconstruct::actions_from_chain(
-                    &self.map, &node_key, &parent,
-                ));
+            let state = entry.key.state();
+            if state.is_solved(self) {
+                return reconstruct::actions_from_chain(
+                    &self.map,
+                    &entry.key,
+                    &records,
+                    terminator.deadline,
+                );
             }
 
-            for succ in node.successors(self) {
-                let g_succ = self.node_g(&succ);
-                let succ_key = StateKey::new(succ.state.clone());
-                let old = best_g.get(&succ_key).copied().unwrap_or(i32::MAX);
-
-                if g_succ >= old {
-                    continue;
-                }
-
-                best_g.insert(succ_key.clone(), g_succ);
-                parent.insert(succ_key, node_key.clone());
-                heap.push(succ);
+            for child in Node::successors(state, entry.cost, self, &mut reach, terminator.deadline)?
+            {
+                let candidate = StateKey::new(child.state);
+                let key = match records.get_key_value(&candidate) {
+                    Some((_, record)) if record.cost <= child.cost => continue,
+                    Some((stored, _)) => Rc::clone(stored),
+                    None => Rc::new(candidate),
+                };
+                records.insert(
+                    Rc::clone(&key),
+                    SearchRecord {
+                        cost: child.cost,
+                        parent: Some(Rc::clone(&entry.key)),
+                    },
+                );
+                heap.push(FrontierEntry {
+                    key,
+                    cost: child.cost,
+                    priority: child.priority,
+                });
             }
         }
 
+        terminator.deadline.check()?;
         Err(SearchError::NoSolution)
     }
 
@@ -466,10 +485,9 @@ impl Solver {
     ///
     /// # Memory vs time
     ///
-    /// IDA* uses memory proportional to the solution depth (typically a few
-    /// hundred bytes), which is dramatically less than A*. The cost is that
-    /// states are re-expanded across iterations — IDA* is usually noticeably
-    /// slower wall-clock than [`Solver::a_star_search`] on the same level.
+    /// IDA* retains the current path, pending siblings, a reusable board flood
+    /// buffer and the per-solver heuristic cache. It re-expands states across
+    /// threshold iterations.
     ///
     /// # Cost model
     ///
@@ -484,21 +502,15 @@ impl Solver {
     /// - [`SearchError::NoSolution`] — exhausted all reachable thresholds.
     /// - [`SearchError::Terminated`] — the [`Terminator`] budget triggered.
     pub fn ida_star_search(&self) -> Result<(), SearchError> {
-        let start: State = self.map.clone().into();
-        let h0 = start.heuristic(self);
-        if h0 == i32::MAX {
-            return Err(SearchError::NoSolution);
-        }
-
-        let mut threshold = h0; // g(start)=0
-        let mut terminator = TerminatorInner::new(self.terminator);
+        let mut terminator = TerminatorInner::new(self.terminator)?;
+        let mut reach = Reachability::new(&self.map, self.strategy == Strategy::OptimalMove);
+        let start = Node::start(self, &mut reach, terminator.deadline)?;
+        let mut threshold = start.heuristic;
+        let mut visited = FxHashSet::default();
 
         loop {
-            let mut visited: FxHashSet<StateKey> = FxHashSet::default();
-
-            match self.ida_dfs(&start, 0, 0, threshold, &mut visited, &mut terminator) {
+            match self.ida_dfs(&start, threshold, &mut visited, &mut terminator, &mut reach)? {
                 IdaDfsResult::Found => return Ok(()),
-                IdaDfsResult::Terminated => return Err(SearchError::Terminated),
                 IdaDfsResult::NextThreshold(next) => {
                     if next == i32::MAX {
                         return Err(SearchError::NoSolution);
@@ -516,64 +528,36 @@ impl Solver {
     /// the current DFS path are considered "seen."
     fn ida_dfs(
         &self,
-        state: &State,
-        pushes: i32,
-        moves: i32,
+        node: &Node,
         threshold: i32,
         visited: &mut FxHashSet<StateKey>,
         terminator: &mut TerminatorInner,
-    ) -> IdaDfsResult {
-        if terminator.tick() {
-            return IdaDfsResult::Terminated;
-        }
+        reach: &mut Reachability,
+    ) -> Result<IdaDfsResult, SearchError> {
+        terminator.tick()?;
 
-        let h = state.heuristic(self);
-        if h == i32::MAX {
-            return IdaDfsResult::NextThreshold(i32::MAX);
-        }
-
-        let g = match self.strategy {
-            Strategy::OptimalMove => moves,
-            Strategy::OptimalPush | Strategy::Fast => pushes,
-            // Greedy in IDA* is unusual but well-defined: f = h, so
-            // thresholds iterate on heuristic values. Convergence is poor
-            // — prefer `a_star_search` for greedy.
-            Strategy::Greedy => 0,
-        };
-        let f = g.saturating_add(h);
-
+        // IDA* uses the unweighted lower bound even when Fast orders children
+        // by weighted priority.
+        let f = node.cost.saturating_add(node.heuristic);
         if f > threshold {
-            return IdaDfsResult::NextThreshold(f);
+            return Ok(IdaDfsResult::NextThreshold(f));
         }
-        if state.is_solved(self) {
-            return IdaDfsResult::Found;
+        if node.state.is_solved(self) {
+            return Ok(IdaDfsResult::Found);
         }
 
-        let key = self.canonical_key(state);
+        let key = StateKey::new(node.state.clone());
         if !visited.insert(key.clone()) {
             // Cycle on the current DFS path; ignore.
-            return IdaDfsResult::NextThreshold(i32::MAX);
+            return Ok(IdaDfsResult::NextThreshold(i32::MAX));
         }
 
-        let node = Node::new(state.clone(), pushes, moves, self);
         let mut min_next = i32::MAX;
-
-        for succ in node.successors(self) {
-            match self.ida_dfs(
-                &succ.state,
-                succ.pushes,
-                succ.moves,
-                threshold,
-                visited,
-                terminator,
-            ) {
+        for succ in Node::successors(&node.state, node.cost, self, reach, terminator.deadline)? {
+            match self.ida_dfs(&succ, threshold, visited, terminator, reach)? {
                 IdaDfsResult::Found => {
                     visited.remove(&key);
-                    return IdaDfsResult::Found;
-                }
-                IdaDfsResult::Terminated => {
-                    visited.remove(&key);
-                    return IdaDfsResult::Terminated;
+                    return Ok(IdaDfsResult::Found);
                 }
                 IdaDfsResult::NextThreshold(t) => {
                     if t < min_next {
@@ -584,18 +568,6 @@ impl Solver {
         }
 
         visited.remove(&key);
-        IdaDfsResult::NextThreshold(min_next)
-    }
-
-    /// Returns the cost-to-come `g` for a node based on the active strategy.
-    fn node_g(&self, node: &Node) -> i32 {
-        match self.strategy {
-            Strategy::OptimalMove => node.moves,
-            Strategy::OptimalPush | Strategy::Fast => node.pushes,
-            // Greedy ignores g; using a constant turns the reopen check into
-            // visited-once semantics (g_succ = 0 is never strictly less than
-            // the recorded 0, so a state is processed only the first time).
-            Strategy::Greedy => 0,
-        }
+        Ok(IdaDfsResult::NextThreshold(min_next))
     }
 }

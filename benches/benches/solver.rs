@@ -1,7 +1,7 @@
 use std::hint::black_box;
 use std::str::FromStr;
 
-use criterion::{criterion_group, Criterion};
+use criterion::{criterion_group, BatchSize, Criterion};
 use sokoban_core::{
     solver::{Solver, Strategy},
     Level,
@@ -27,6 +27,25 @@ fn a_star_search(c: &mut Criterion) {
 
     let level = load_level_from_file("assets/BoxWorld_100.xsb", 3);
     bench_solve(level);
+}
+
+fn cold_a_star_search(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cold A*");
+    for (pack, number, strategy) in [
+        ("BoxWorld_100", 3, Strategy::Fast),
+        ("Microban_155", 10, Strategy::OptimalMove),
+        ("Microban II_135", 72, Strategy::Fast),
+    ] {
+        let level = load_level_from_file(format!("assets/{pack}.xsb"), number);
+        group.bench_function(format!("{pack} #{number} {strategy:?}"), |b| {
+            b.iter_batched(
+                || Solver::new(level.map().clone(), strategy),
+                |solver| solver.a_star_search().unwrap(),
+                BatchSize::PerIteration,
+            )
+        });
+    }
+    group.finish();
 }
 
 // fn ida_star_search(c: &mut Criterion) {
@@ -61,4 +80,4 @@ fn tunnels(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, a_star_search, tunnels);
+criterion_group!(benches, a_star_search, cold_a_star_search, tunnels);
